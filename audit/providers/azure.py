@@ -1,0 +1,407 @@
+"""Azure findings collector.
+
+Connects via azure-identity's DefaultAzureCredential, which picks up the
+local `az login` session automatically — never asks for or accepts a
+service principal secret directly. The subscription to scan is read from
+AZURE_SUBSCRIPTION_ID if set, otherwise from `az account show` (the
+currently active `az` CLI subscription).
+
+Every data source is collected independently and wrapped so a missing
+permission or unavailable API produces a single informational finding
+instead of crashing the whole scan — same pattern as providers/aws.py.
+
+Dollar amounts follow the same honesty rule as the AWS provider: only
+reported where they rest on a defensible basis (attached managed disk size
+at a documented approximate rate). Everything else reports $0 and says so.
+"""
+
+import logging
+import subprocess
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from azure.core.exceptions import ClientAuthenticationError, ResourceNotFoundError
+from azure.identity import DefaultAzureCredential
+from azure.mgmt.advisor import AdvisorManagementClient
+from azure.mgmt.compute import ComputeManagementClient
+from azure.mgmt.costmanagement import CostManagementClient
+from azure.mgmt.costmanagement.models import (
+    QueryAggregation,
+    QueryDataset,
+    QueryDefinition,
+    QueryGrouping,
+    QueryTimePeriod,
+)
+from azure.mgmt.monitor import MonitorManagementClient
+from azure.mgmt.resource.resources import ResourceManagementClient
+from azure.mgmt.security import SecurityCenter
+from azure.mgmt.storage import StorageManagementClient
+
+from audit.findings import Category, Finding, Severity
+
+log = logging.getLogger(__name__)
+
+# Approximate Standard SSD managed disk rate (USD/GB-month) — a documented
+# estimate, not a live Retail Prices API lookup, same caveat as the AWS
+# provider's EBS estimate.
+_DISK_GB_MONTHLY_RATE = 0.05
+
+
+class AzureConfigError(Exception):
+    """Raised when there's no way to determine which subscription to scan."""
+
+
+def _get_subscription_id() -> str:
+    import os
+
+    env_value = os.environ.get("AZURE_SUBSCRIPTION_ID")
+    if env_value:
+        return env_value
+
+    try:
+        result = subprocess.run(
+            ["az", "account", "show", "--query", "id", "-o", "tsv"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        subscription_id = result.stdout.strip()
+        if subscription_id:
+            return subscription_id
+    except (subprocess.SubprocessError, FileNotFoundError, OSError) as exc:
+        log.debug("az CLI subscription lookup failed: %s", exc)
+
+    raise AzureConfigError(
+        "Could not determine which Azure subscription to scan. Run `az login` "
+        "(and `az account set --subscription <id>` if you have more than one), "
+        "or set AZURE_SUBSCRIPTION_ID in .env."
+    )
+
+
+class AzureProvider:
+    def __init__(self, credential=None, subscription_id: Optional[str] = None):
+        self.credential = credential or DefaultAzureCredential()
+        self.subscription_id = subscription_id or _get_subscription_id()
+        self.scope = f"/subscriptions/{self.subscription_id}"
+
+    def collect(self) -> list[Finding]:
+        findings: list[Finding] = []
+        collectors = [
+            self._collect_cost_management,
+            self._collect_advisor,
+            self._collect_vms,
+            self._collect_unattached_disks,
+            self._collect_storage_accounts,
+            self._collect_security_center,
+            self._collect_empty_resource_groups,
+        ]
+        for collector in collectors:
+            try:
+                findings.extend(collector())
+            except ClientAuthenticationError as exc:
+                findings.append(
+                    Finding(
+                        provider="azure",
+                        category=Category.COMPLIANCE,
+                        severity=Severity.LOW,
+                        service=collector.__name__.replace("_collect_", "").upper(),
+                        resource_type="scan",
+                        resource_id="n/a",
+                        title="Azure authentication failed",
+                        description=f"Run `az login` and try again: {exc}",
+                        remediation="Run `az login`, then re-run the audit.",
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - graceful degradation by design, mirrors providers/aws.py
+                log.warning("[%s] failed, skipping: %s", collector.__name__, exc)
+                findings.append(
+                    Finding(
+                        provider="azure",
+                        category=Category.COMPLIANCE,
+                        severity=Severity.LOW,
+                        service=collector.__name__.replace("_collect_", "").upper(),
+                        resource_type="scan",
+                        resource_id="n/a",
+                        title=f"Could not scan {collector.__name__.replace('_collect_', '')}",
+                        description=f"Scan failed, likely a missing role assignment: {exc}",
+                        remediation="Grant Reader access for this service and re-run the audit.",
+                    )
+                )
+        return findings
+
+    # ── Cost Management ──────────────────────────────────────────────────
+
+    def _collect_cost_management(self) -> list[Finding]:
+        client = CostManagementClient(self.credential)
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(days=30)
+
+        parameters = QueryDefinition(
+            type="ActualCost",
+            timeframe="Custom",
+            time_period=QueryTimePeriod(from_property=start, to=end),
+            dataset=QueryDataset(
+                granularity="None",
+                aggregation={"totalCost": QueryAggregation(name="Cost", function="Sum")},
+                grouping=[QueryGrouping(type="Dimension", name="ResourceGroup")],
+            ),
+        )
+        result = client.query.usage(scope=self.scope, parameters=parameters)
+        props = result.properties if result else None
+        if not props or not props.rows:
+            return []
+
+        columns = [c.name for c in props.columns]
+        cost_idx = columns.index("Cost") if "Cost" in columns else 0
+        rg_idx = columns.index("ResourceGroup") if "ResourceGroup" in columns else 1
+
+        by_rg = sorted(props.rows, key=lambda row: row[cost_idx], reverse=True)[:5]
+        if not by_rg:
+            return []
+
+        summary = ", ".join(f"{row[rg_idx]} (${row[cost_idx]:,.2f})" for row in by_rg)
+        return [
+            Finding(
+                provider="azure",
+                category=Category.WASTE,
+                severity=Severity.LOW,
+                service="COST_MANAGEMENT",
+                resource_type="cost_summary",
+                resource_id="top_5_resource_groups_30d",
+                title="Top 5 resource groups by spend (last 30 days)",
+                description=f"Highest-spend resource groups over the last 30 days: {summary}.",
+                remediation="Review these resource groups first for rightsizing and cleanup.",
+            )
+        ]
+
+    # ── Advisor ──────────────────────────────────────────────────────────
+
+    def _collect_advisor(self) -> list[Finding]:
+        client = AdvisorManagementClient(self.credential, self.subscription_id)
+        findings: list[Finding] = []
+
+        for category, finding_category in (("Cost", Category.WASTE), ("Security", Category.SECURITY)):
+            recommendations = client.recommendations.list(filter=f"Category eq '{category}'")
+            for rec in recommendations:
+                findings.append(
+                    Finding(
+                        provider="azure",
+                        category=finding_category,
+                        severity=Severity.HIGH if rec.impact == "High" else Severity.MEDIUM,
+                        service="ADVISOR",
+                        resource_type=rec.impacted_field or "resource",
+                        resource_id=rec.impacted_value or rec.id or "unknown",
+                        title=(rec.short_description.problem if rec.short_description else "Advisor recommendation")[:200],
+                        description=(rec.short_description.solution if rec.short_description else "")[:500],
+                        remediation=rec.short_description.solution if rec.short_description else "See Azure Advisor for details.",
+                    )
+                )
+        return findings
+
+    # ── Virtual Machines ─────────────────────────────────────────────────
+
+    def _collect_vms(self) -> list[Finding]:
+        compute = ComputeManagementClient(self.credential, self.subscription_id)
+        monitor = MonitorManagementClient(self.credential, self.subscription_id)
+        findings: list[Finding] = []
+
+        for vm in compute.virtual_machines.list_all(status_only="true"):
+            findings.extend(self._check_vm(vm, compute, monitor))
+        return findings
+
+    def _check_vm(self, vm, compute, monitor) -> list[Finding]:
+        findings: list[Finding] = []
+        props = vm.properties
+        statuses = (props.instance_view.statuses if props.instance_view else []) or []
+        power_state = next((s.code for s in statuses if s.code and s.code.startswith("PowerState/")), "")
+
+        if power_state == "PowerState/deallocated":
+            waste = self._estimate_disk_waste(props)
+            findings.append(
+                Finding(
+                    provider="azure",
+                    category=Category.WASTE,
+                    severity=Severity.MEDIUM,
+                    service="VM",
+                    resource_type="virtual_machine",
+                    resource_id=vm.id or vm.name,
+                    title="Deallocated VM still paying for disk storage",
+                    description="VM is deallocated but its managed disks continue to bill.",
+                    remediation="Delete if no longer needed, or snapshot and remove the disks.",
+                    estimated_monthly_waste_usd=waste,
+                )
+            )
+        elif power_state == "PowerState/running":
+            avg_cpu = self._avg_cpu_utilization(vm.id, monitor)
+            if avg_cpu is not None and avg_cpu < 5.0:
+                findings.append(
+                    Finding(
+                        provider="azure",
+                        category=Category.WASTE,
+                        severity=Severity.MEDIUM,
+                        service="VM",
+                        resource_type="virtual_machine",
+                        resource_id=vm.id or vm.name,
+                        title=f"Underutilized VM ({avg_cpu:.1f}% avg CPU)",
+                        description="Average CPU utilization over the last 7 days was under 5%.",
+                        remediation="Downsize to a smaller VM size or consolidate workloads.",
+                        estimated_monthly_waste_usd=0.0,
+                    )
+                )
+        return findings
+
+    @staticmethod
+    def _estimate_disk_waste(vm_properties) -> float:
+        storage = vm_properties.storage_profile
+        if not storage:
+            return 0.0
+        total_gb = 0
+        if storage.os_disk and storage.os_disk.disk_size_gb:
+            total_gb += storage.os_disk.disk_size_gb
+        for disk in storage.data_disks or []:
+            if disk.disk_size_gb:
+                total_gb += disk.disk_size_gb
+        return round(total_gb * _DISK_GB_MONTHLY_RATE, 2)
+
+    @staticmethod
+    def _avg_cpu_utilization(resource_id: str, monitor) -> Optional[float]:
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(days=7)
+        response = monitor.metrics.list(
+            resource_uri=resource_id,
+            timespan=f"{start.isoformat()}/{end.isoformat()}",
+            interval="P1D",
+            metricnames="Percentage CPU",
+            aggregation="Average",
+        )
+        points = []
+        for metric in response.value or []:
+            for series in metric.timeseries or []:
+                for data in series.data or []:
+                    if data.average is not None:
+                        points.append(data.average)
+        if not points:
+            return None
+        return sum(points) / len(points)
+
+    # ── Unattached managed disks ─────────────────────────────────────────
+
+    def _collect_unattached_disks(self) -> list[Finding]:
+        compute = ComputeManagementClient(self.credential, self.subscription_id)
+        findings: list[Finding] = []
+
+        for disk in compute.disks.list():
+            if disk.managed_by:
+                continue
+            size_gb = disk.properties.disk_size_gb if disk.properties else 0
+            findings.append(
+                Finding(
+                    provider="azure",
+                    category=Category.WASTE,
+                    severity=Severity.MEDIUM,
+                    service="DISK",
+                    resource_type="managed_disk",
+                    resource_id=disk.id or disk.name,
+                    title=f"Unattached managed disk ({size_gb} GB)",
+                    description="This disk isn't attached to any VM.",
+                    remediation="Delete it if no longer needed, or attach it.",
+                    estimated_monthly_waste_usd=round((size_gb or 0) * _DISK_GB_MONTHLY_RATE, 2),
+                )
+            )
+        return findings
+
+    # ── Storage accounts ─────────────────────────────────────────────────
+
+    def _collect_storage_accounts(self) -> list[Finding]:
+        storage = StorageManagementClient(self.credential, self.subscription_id)
+        findings: list[Finding] = []
+
+        for account in storage.storage_accounts.list():
+            resource_group = self._resource_group_from_id(account.id)
+            if not resource_group:
+                continue
+            if not self._has_management_policy(storage, resource_group, account.name):
+                findings.append(
+                    Finding(
+                        provider="azure",
+                        category=Category.WASTE,
+                        severity=Severity.LOW,
+                        service="STORAGE",
+                        resource_type="storage_account",
+                        resource_id=account.id or account.name,
+                        title="No lifecycle management policy",
+                        description="This storage account has no policy to move cold data to a cheaper tier.",
+                        remediation="Add a lifecycle management policy to transition old blobs to Cool/Archive.",
+                    )
+                )
+        return findings
+
+    @staticmethod
+    def _resource_group_from_id(resource_id: Optional[str]) -> Optional[str]:
+        if not resource_id:
+            return None
+        parts = resource_id.split("/")
+        try:
+            return parts[parts.index("resourceGroups") + 1]
+        except (ValueError, IndexError):
+            return None
+
+    @staticmethod
+    def _has_management_policy(storage, resource_group: str, account_name: str) -> bool:
+        try:
+            storage.management_policies.get(resource_group, account_name, "default")
+            return True
+        except ResourceNotFoundError:
+            return False
+
+    # ── Security Center ──────────────────────────────────────────────────
+
+    def _collect_security_center(self) -> list[Finding]:
+        client = SecurityCenter(self.credential, self.subscription_id)
+        findings: list[Finding] = []
+
+        for assessment in client.assessments.list(scope=self.scope):
+            status = getattr(assessment.status, "code", None) if assessment.status else None
+            severity = getattr(assessment.metadata, "severity", None) if assessment.metadata else None
+            if status != "Unhealthy" or severity != "High":
+                continue
+            findings.append(
+                Finding(
+                    provider="azure",
+                    category=Category.SECURITY,
+                    severity=Severity.HIGH,
+                    service="SECURITY_CENTER",
+                    resource_type="assessment",
+                    resource_id=assessment.id or "unknown",
+                    title=(getattr(assessment.metadata, "display_name", None) or "Security assessment")[:200],
+                    description=(getattr(assessment.metadata, "description", None) or "")[:500],
+                    remediation=getattr(assessment.metadata, "remediation_description", None)
+                    or "See Microsoft Defender for Cloud for remediation steps.",
+                )
+            )
+        return findings
+
+    # ── Empty resource groups ────────────────────────────────────────────
+
+    def _collect_empty_resource_groups(self) -> list[Finding]:
+        client = ResourceManagementClient(self.credential, self.subscription_id)
+        findings: list[Finding] = []
+
+        for rg in client.resource_groups.list():
+            resources = list(client.resources.list_by_resource_group(rg.name))
+            if not resources:
+                findings.append(
+                    Finding(
+                        provider="azure",
+                        category=Category.WASTE,
+                        severity=Severity.LOW,
+                        service="RESOURCE_GROUP",
+                        resource_type="resource_group",
+                        resource_id=rg.id or rg.name,
+                        title="Empty resource group",
+                        description="This resource group has no resources in it.",
+                        remediation="Delete it if it's no longer needed.",
+                    )
+                )
+        return findings
