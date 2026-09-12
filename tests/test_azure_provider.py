@@ -39,6 +39,9 @@ class TestCollectGracefulFailure:
         provider._collect_vms = MagicMock(return_value=[])
         provider._collect_unattached_disks = MagicMock(return_value=[])
         provider._collect_storage_accounts = MagicMock(return_value=[])
+        provider._collect_storage_secure_transfer = MagicMock(return_value=[])
+        provider._collect_storage_public_access = MagicMock(return_value=[])
+        provider._collect_nsg_open_management_ports = MagicMock(return_value=[])
         provider._collect_security_center = MagicMock(return_value=[])
         provider._collect_empty_resource_groups = MagicMock(return_value=[])
 
@@ -57,6 +60,9 @@ class TestCollectGracefulFailure:
         provider._collect_vms = MagicMock(return_value=[])
         provider._collect_unattached_disks = MagicMock(return_value=[])
         provider._collect_storage_accounts = MagicMock(return_value=[])
+        provider._collect_storage_secure_transfer = MagicMock(return_value=[])
+        provider._collect_storage_public_access = MagicMock(return_value=[])
+        provider._collect_nsg_open_management_ports = MagicMock(return_value=[])
         provider._collect_security_center = MagicMock(return_value=[])
         provider._collect_empty_resource_groups = MagicMock(return_value=[])
 
@@ -149,6 +155,144 @@ class TestStorageAccounts:
         storage.management_policies.get.return_value = SimpleNamespace()
         with patch("audit.providers.azure.StorageManagementClient", return_value=storage):
             findings = provider._collect_storage_accounts()
+        assert findings == []
+
+
+class TestStorageSecureTransfer:
+    def test_https_only_disabled_flagged(self):
+        provider = _provider()
+        storage = MagicMock()
+        account = SimpleNamespace(
+            id="/subscriptions/x/resourceGroups/rg1/providers/Microsoft.Storage/storageAccounts/acct1",
+            name="acct1",
+            properties=SimpleNamespace(enable_https_traffic_only=False, allow_blob_public_access=False),
+        )
+        storage.storage_accounts.list.return_value = [account]
+        with patch("audit.providers.azure.StorageManagementClient", return_value=storage):
+            findings = provider._collect_storage_secure_transfer()
+        assert len(findings) == 1
+        assert "CIS 4.1" in findings[0].title
+
+    def test_https_only_enabled_not_flagged(self):
+        provider = _provider()
+        storage = MagicMock()
+        account = SimpleNamespace(
+            id="acct2",
+            name="acct2",
+            properties=SimpleNamespace(enable_https_traffic_only=True, allow_blob_public_access=False),
+        )
+        storage.storage_accounts.list.return_value = [account]
+        with patch("audit.providers.azure.StorageManagementClient", return_value=storage):
+            findings = provider._collect_storage_secure_transfer()
+        assert findings == []
+
+
+class TestStoragePublicAccess:
+    def test_public_blob_access_allowed_flagged(self):
+        provider = _provider()
+        storage = MagicMock()
+        account = SimpleNamespace(
+            id="/subscriptions/x/resourceGroups/rg1/providers/Microsoft.Storage/storageAccounts/acct1",
+            name="acct1",
+            properties=SimpleNamespace(enable_https_traffic_only=True, allow_blob_public_access=True),
+        )
+        storage.storage_accounts.list.return_value = [account]
+        with patch("audit.providers.azure.StorageManagementClient", return_value=storage):
+            findings = provider._collect_storage_public_access()
+        assert len(findings) == 1
+        assert "CIS 4.17" in findings[0].title
+
+    def test_public_blob_access_disabled_not_flagged(self):
+        provider = _provider()
+        storage = MagicMock()
+        account = SimpleNamespace(
+            id="acct2",
+            name="acct2",
+            properties=SimpleNamespace(enable_https_traffic_only=True, allow_blob_public_access=False),
+        )
+        storage.storage_accounts.list.return_value = [account]
+        with patch("audit.providers.azure.StorageManagementClient", return_value=storage):
+            findings = provider._collect_storage_public_access()
+        assert findings == []
+
+
+class TestNsgOpenManagementPorts:
+    def _rule(self, access="Allow", direction="Inbound", source="*", dest_port="3389"):
+        return SimpleNamespace(
+            properties=SimpleNamespace(
+                access=access,
+                direction=direction,
+                source_address_prefix=source,
+                source_address_prefixes=None,
+                destination_port_range=dest_port,
+                destination_port_ranges=None,
+            )
+        )
+
+    def _nsg(self, rules):
+        return SimpleNamespace(id="/subscriptions/x/resourceGroups/rg1/providers/Microsoft.Network/networkSecurityGroups/nsg1", name="nsg1", security_rules=rules)
+
+    def test_rdp_open_to_internet_flagged(self):
+        provider = _provider()
+        network = MagicMock()
+        network.network_security_groups.list_all.return_value = [self._nsg([self._rule(dest_port="3389")])]
+        with patch("audit.providers.azure.NetworkManagementClient", return_value=network):
+            findings = provider._collect_nsg_open_management_ports()
+        assert len(findings) == 1
+        assert "CIS 7.1" in findings[0].title
+
+    def test_ssh_open_to_internet_flagged(self):
+        provider = _provider()
+        network = MagicMock()
+        network.network_security_groups.list_all.return_value = [self._nsg([self._rule(dest_port="22")])]
+        with patch("audit.providers.azure.NetworkManagementClient", return_value=network):
+            findings = provider._collect_nsg_open_management_ports()
+        assert len(findings) == 1
+        assert "CIS 7.2" in findings[0].title
+
+    def test_wildcard_port_range_flagged_for_both(self):
+        provider = _provider()
+        network = MagicMock()
+        network.network_security_groups.list_all.return_value = [self._nsg([self._rule(dest_port="*")])]
+        with patch("audit.providers.azure.NetworkManagementClient", return_value=network):
+            findings = provider._collect_nsg_open_management_ports()
+        assert len(findings) == 2
+
+    def test_port_range_covering_target_flagged(self):
+        provider = _provider()
+        network = MagicMock()
+        network.network_security_groups.list_all.return_value = [self._nsg([self._rule(dest_port="3300-3400")])]
+        with patch("audit.providers.azure.NetworkManagementClient", return_value=network):
+            findings = provider._collect_nsg_open_management_ports()
+        assert len(findings) == 1
+        assert "CIS 7.1" in findings[0].title
+
+    def test_restricted_source_not_flagged(self):
+        provider = _provider()
+        network = MagicMock()
+        network.network_security_groups.list_all.return_value = [
+            self._nsg([self._rule(source="10.0.0.0/8", dest_port="3389")])
+        ]
+        with patch("audit.providers.azure.NetworkManagementClient", return_value=network):
+            findings = provider._collect_nsg_open_management_ports()
+        assert findings == []
+
+    def test_deny_rule_not_flagged(self):
+        provider = _provider()
+        network = MagicMock()
+        network.network_security_groups.list_all.return_value = [
+            self._nsg([self._rule(access="Deny", dest_port="3389")])
+        ]
+        with patch("audit.providers.azure.NetworkManagementClient", return_value=network):
+            findings = provider._collect_nsg_open_management_ports()
+        assert findings == []
+
+    def test_other_port_not_flagged(self):
+        provider = _provider()
+        network = MagicMock()
+        network.network_security_groups.list_all.return_value = [self._nsg([self._rule(dest_port="443")])]
+        with patch("audit.providers.azure.NetworkManagementClient", return_value=network):
+            findings = provider._collect_nsg_open_management_ports()
         assert findings == []
 
 

@@ -23,6 +23,7 @@ azure = [
     "azure-mgmt-security>=6.0",
     "azure-mgmt-resource>=23.0",
     "azure-mgmt-monitor>=6.0",
+    "azure-mgmt-network>=28.0",
 ]
 dev = [
     "pytest>=8.0",

@@ -33,6 +33,7 @@ from azure.mgmt.costmanagement.models import (
     QueryTimePeriod,
 )
 from azure.mgmt.monitor import MonitorManagementClient
+from azure.mgmt.network import NetworkManagementClient
 from azure.mgmt.resource.resources import ResourceManagementClient
 from azure.mgmt.security import SecurityCenter
 from azure.mgmt.storage import StorageManagementClient
@@ -93,6 +94,9 @@ class AzureProvider:
             self._collect_vms,
             self._collect_unattached_disks,
             self._collect_storage_accounts,
+            self._collect_storage_secure_transfer,
+            self._collect_storage_public_access,
+            self._collect_nsg_open_management_ports,
             self._collect_security_center,
             self._collect_empty_resource_groups,
         ]
@@ -335,6 +339,131 @@ class AzureProvider:
                         remediation="Add a lifecycle management policy to transition old blobs to Cool/Archive.",
                     )
                 )
+        return findings
+
+    # ── CIS Microsoft Azure Foundations Benchmark v3.0.0 — bespoke ARM checks ──
+    #
+    # These four checks are self-contained, Reader-scoped ARM API calls — no
+    # dependency on Microsoft Defender for Cloud's Regulatory Compliance API,
+    # which requires the subscription to be on Defender's paid standard
+    # pricing tier (confirmed live: a 400 "no standard pricing bundle" error
+    # on a subscription without it). Matches this codebase's own AWS provider
+    # philosophy of self-contained checks that work for any customer at zero
+    # extra cost. CIS control IDs are embedded in each finding's title so
+    # compliance/cis_azure_mapping.py can match on them.
+
+    def _collect_storage_secure_transfer(self) -> list[Finding]:
+        """CIS 4.1 — 'Secure transfer required' must be enabled."""
+        storage = StorageManagementClient(self.credential, self.subscription_id)
+        findings: list[Finding] = []
+
+        for account in storage.storage_accounts.list():
+            props = account.properties
+            if props and props.enable_https_traffic_only is False:
+                findings.append(
+                    Finding(
+                        provider="azure",
+                        category=Category.SECURITY,
+                        severity=Severity.HIGH,
+                        service="STORAGE",
+                        resource_type="storage_account",
+                        resource_id=account.id or account.name,
+                        title="CIS 4.1: Secure transfer required is disabled",
+                        description="This storage account allows unencrypted (HTTP) access to blobs, "
+                        "files, queues, and tables, not just HTTPS.",
+                        remediation="Enable 'Secure transfer required': "
+                        "az storage account update --name <account> --https-only true",
+                    )
+                )
+        return findings
+
+    def _collect_storage_public_access(self) -> list[Finding]:
+        """CIS 4.17 — 'Allow Blob Anonymous Access' must be disabled."""
+        storage = StorageManagementClient(self.credential, self.subscription_id)
+        findings: list[Finding] = []
+
+        for account in storage.storage_accounts.list():
+            props = account.properties
+            if props and props.allow_blob_public_access:
+                findings.append(
+                    Finding(
+                        provider="azure",
+                        category=Category.SECURITY,
+                        severity=Severity.HIGH,
+                        service="STORAGE",
+                        resource_type="storage_account",
+                        resource_id=account.id or account.name,
+                        title="CIS 4.17: Storage account allows Blob anonymous access",
+                        description="This storage account permits anonymous (unauthenticated) "
+                        "public read access to blob containers configured for it.",
+                        remediation="Disable anonymous blob access: "
+                        "az storage account update --name <account> --allow-blob-public-access false",
+                    )
+                )
+        return findings
+
+    _INTERNET_SOURCE_PREFIXES = {"*", "0.0.0.0/0", "internet", "any"}
+
+    @classmethod
+    def _rule_exposes_port(cls, rule, port: int) -> bool:
+        props = rule.properties if hasattr(rule, "properties") else rule
+        if not props or props.access != "Allow" or props.direction != "Inbound":
+            return False
+
+        sources = props.source_address_prefixes or (
+            [props.source_address_prefix] if props.source_address_prefix else []
+        )
+        if not any((s or "").strip().lower() in cls._INTERNET_SOURCE_PREFIXES for s in sources):
+            return False
+
+        ranges = props.destination_port_ranges or (
+            [props.destination_port_range] if props.destination_port_range else []
+        )
+        for port_range in ranges:
+            if not port_range:
+                continue
+            port_range = port_range.strip()
+            if port_range == "*":
+                return True
+            if "-" in port_range:
+                lo, hi = port_range.split("-", 1)
+                try:
+                    if int(lo) <= port <= int(hi):
+                        return True
+                except ValueError:
+                    continue
+            else:
+                try:
+                    if int(port_range) == port:
+                        return True
+                except ValueError:
+                    continue
+        return False
+
+    def _collect_nsg_open_management_ports(self) -> list[Finding]:
+        """CIS 7.1 (RDP/3389) and 7.2 (SSH/22) — restrict management ports from the internet."""
+        network = NetworkManagementClient(self.credential, self.subscription_id)
+        findings: list[Finding] = []
+
+        for nsg in network.network_security_groups.list_all():
+            rules = nsg.security_rules or []
+            for port, control_id, name in ((3389, "7.1", "RDP"), (22, "7.2", "SSH")):
+                if any(self._rule_exposes_port(rule, port) for rule in rules):
+                    findings.append(
+                        Finding(
+                            provider="azure",
+                            category=Category.SECURITY,
+                            severity=Severity.HIGH,
+                            service="NETWORK",
+                            resource_type="network_security_group",
+                            resource_id=nsg.id or nsg.name,
+                            title=f"CIS {control_id}: {name} access from the internet is not restricted",
+                            description=f"This network security group has a rule allowing inbound "
+                            f"{name} (port {port}) from any source on the internet.",
+                            remediation=f"Restrict the rule's source to specific trusted IP ranges, "
+                            f"or remove it and use Azure Bastion / a VPN for {name} access.",
+                        )
+                    )
         return findings
 
     @staticmethod
