@@ -48,6 +48,14 @@ log = logging.getLogger(__name__)
 _DISK_GB_MONTHLY_RATE = 0.05
 
 
+def _az_tags(resource) -> dict:
+    """Lower-cased tags of an Azure SDK resource, {} when absent (scope filter only)."""
+    tags = getattr(resource, "tags", None)
+    if not isinstance(tags, dict):
+        return {}
+    return {str(k).lower(): str(v if v is not None else "").lower() for k, v in tags.items() if k}
+
+
 class AzureConfigError(Exception):
     """Raised when there's no way to determine which subscription to scan."""
 
@@ -230,6 +238,7 @@ class AzureProvider:
                     service="VM",
                     resource_type="virtual_machine",
                     resource_id=vm.id or vm.name,
+                    tags=_az_tags(vm),
                     title="Deallocated VM still paying for disk storage",
                     description="VM is deallocated but its managed disks continue to bill.",
                     remediation="Delete if no longer needed, or snapshot and remove the disks.",
@@ -247,6 +256,7 @@ class AzureProvider:
                         service="VM",
                         resource_type="virtual_machine",
                         resource_id=vm.id or vm.name,
+                        tags=_az_tags(vm),
                         title=f"Underutilized VM ({avg_cpu:.1f}% avg CPU)",
                         description="Average CPU utilization over the last 7 days was under 5%.",
                         remediation="Downsize to a smaller VM size or consolidate workloads.",
@@ -307,6 +317,7 @@ class AzureProvider:
                     service="DISK",
                     resource_type="managed_disk",
                     resource_id=disk.id or disk.name,
+                    tags=_az_tags(disk),
                     title=f"Unattached managed disk ({size_gb} GB)",
                     description="This disk isn't attached to any VM.",
                     remediation="Delete it if no longer needed, or attach it.",
@@ -334,6 +345,7 @@ class AzureProvider:
                         service="STORAGE",
                         resource_type="storage_account",
                         resource_id=account.id or account.name,
+                        tags=_az_tags(account),
                         title="No lifecycle management policy",
                         description="This storage account has no policy to move cold data to a cheaper tier.",
                         remediation="Add a lifecycle management policy to transition old blobs to Cool/Archive.",
@@ -368,6 +380,7 @@ class AzureProvider:
                         service="STORAGE",
                         resource_type="storage_account",
                         resource_id=account.id or account.name,
+                        tags=_az_tags(account),
                         title="CIS 4.1: Secure transfer required is disabled",
                         description="This storage account allows unencrypted (HTTP) access to blobs, "
                         "files, queues, and tables, not just HTTPS.",
@@ -393,6 +406,7 @@ class AzureProvider:
                         service="STORAGE",
                         resource_type="storage_account",
                         resource_id=account.id or account.name,
+                        tags=_az_tags(account),
                         title="CIS 4.17: Storage account allows Blob anonymous access",
                         description="This storage account permits anonymous (unauthenticated) "
                         "public read access to blob containers configured for it.",
@@ -457,6 +471,7 @@ class AzureProvider:
                             service="NETWORK",
                             resource_type="network_security_group",
                             resource_id=nsg.id or nsg.name,
+                            tags=_az_tags(nsg),
                             title=f"CIS {control_id}: {name} access from the internet is not restricted",
                             description=f"This network security group has a rule allowing inbound "
                             f"{name} (port {port}) from any source on the internet.",
@@ -528,6 +543,7 @@ class AzureProvider:
                         service="RESOURCE_GROUP",
                         resource_type="resource_group",
                         resource_id=rg.id or rg.name,
+                        tags=_az_tags(rg),
                         title="Empty resource group",
                         description="This resource group has no resources in it.",
                         remediation="Delete it if it's no longer needed.",

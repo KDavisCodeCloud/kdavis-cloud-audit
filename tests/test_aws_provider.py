@@ -306,6 +306,61 @@ class TestIAM:
         findings = provider._check_iam_user({"UserName": "jdoe"}, iam)
         assert findings == []
 
+    # Rehearsal 2026-12-21 false positives (R2-2): programmatic-only users and
+    # inactive keys must not be reported.
+    def test_user_without_console_password_not_flagged_for_mfa(self):
+        provider = _provider()
+        iam = MagicMock()
+        iam.list_mfa_devices.return_value = {"MFADevices": []}
+        iam.get_login_profile.side_effect = ClientError({"Error": {"Code": "NoSuchEntity"}}, "GetLoginProfile")
+        iam.list_access_keys.return_value = {"AccessKeyMetadata": []}
+
+        assert provider._check_iam_user({"UserName": "ci-bot"}, iam) == []
+
+    def test_console_user_without_mfa_flagged_as_verified(self):
+        provider = _provider()
+        iam = MagicMock()
+        iam.list_mfa_devices.return_value = {"MFADevices": []}
+        iam.get_login_profile.return_value = {"LoginProfile": {"UserName": "jdoe"}}
+        iam.list_access_keys.return_value = {"AccessKeyMetadata": []}
+
+        findings = provider._check_iam_user({"UserName": "jdoe"}, iam)
+        assert [f.title for f in findings] == ["User has no MFA device"]
+
+    def test_unreadable_login_profile_flags_with_verify_note(self):
+        provider = _provider()
+        iam = MagicMock()
+        iam.list_mfa_devices.return_value = {"MFADevices": []}
+        iam.get_login_profile.side_effect = ClientError({"Error": {"Code": "AccessDenied"}}, "GetLoginProfile")
+        iam.list_access_keys.return_value = {"AccessKeyMetadata": []}
+
+        findings = provider._check_iam_user({"UserName": "jdoe"}, iam)
+        assert len(findings) == 1
+        assert "not verified" in findings[0].title
+        assert "credential report" in findings[0].description
+
+    def test_inactive_old_key_not_flagged(self):
+        provider = _provider()
+        iam = MagicMock()
+        iam.list_mfa_devices.return_value = {"MFADevices": [{"SerialNumber": "x"}]}
+        old = datetime.now(timezone.utc) - timedelta(days=344)
+        iam.list_access_keys.return_value = {"AccessKeyMetadata": [
+            {"AccessKeyId": "AKIAOLDINACTIVE00001", "CreateDate": old, "Status": "Inactive"},
+            {"AccessKeyId": "AKIAOLDACTIVE0000002", "CreateDate": old, "Status": "Active"},
+        ]}
+
+        findings = provider._check_iam_user({"UserName": "jdoe"}, iam)
+        assert [f.resource_id for f in findings] == ["AKIAOLDACTIVE0000002"]
+        assert findings[0].title.startswith("Active access key not rotated")
+
+    def test_ec2_and_rds_findings_carry_tags_for_scope_filter(self):
+        provider = _provider()
+        db = {"DBInstanceIdentifier": "db1", "DBInstanceStatus": "stopped", "MultiAZ": False,
+              "TagList": [{"Key": "Purpose", "Value": "Live-Validation"}]}
+        findings = provider._check_rds_instance(db, MagicMock())
+        assert findings and findings[0].tags == {"purpose": "live-validation"}
+        assert "tags" not in findings[0].to_dict()
+
 
 class TestTrustedAdvisor:
     def test_subscription_required_produces_one_note(self):
