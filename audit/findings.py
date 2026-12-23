@@ -39,6 +39,11 @@ class Finding:
     estimated_monthly_waste_usd: float = 0.0
     finding_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     detected_at: str = field(default_factory=_now_iso)
+    # Resource tags, lower-cased, where the collector already had them in hand
+    # (EC2, RDS, Azure resources). Used only by the scope-exclusion filter
+    # (audit/scope.py) before sanitization; never written to the report,
+    # because tag values can carry names or other identifying text.
+    tags: dict = field(default_factory=dict, compare=False, repr=False)
 
     def __post_init__(self):
         if self.estimated_monthly_waste_usd < 0:
@@ -59,6 +64,24 @@ class Finding:
             "estimated_monthly_waste_usd": self.estimated_monthly_waste_usd,
             "detected_at": self.detected_at,
         }
+
+
+def with_tags(findings: list["Finding"], tags) -> list["Finding"]:
+    """Attach a resource's tags to the findings raised for it.
+
+    Accepts AWS ([{"Key": k, "Value": v}]) or Azure ({k: v}) shapes; anything
+    else (None, a MagicMock in tests) leaves the findings untouched.
+    """
+    if isinstance(tags, dict):
+        pairs = tags.items()
+    elif isinstance(tags, list):
+        pairs = [(t.get("Key"), t.get("Value")) for t in tags if isinstance(t, dict)]
+    else:
+        return findings
+    normalized = {str(k).lower(): str(v if v is not None else "").lower() for k, v in pairs if k}
+    for f in findings:
+        f.tags = dict(normalized)
+    return findings
 
 
 def sort_by_priority(findings: list[Finding]) -> list[Finding]:

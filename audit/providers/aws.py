@@ -23,7 +23,7 @@ from typing import Optional
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from audit.findings import Category, Finding, Severity
+from audit.findings import Category, Finding, Severity, with_tags
 
 log = logging.getLogger(__name__)
 
@@ -200,7 +200,7 @@ class AWSProvider:
                     )
                 )
 
-        return findings
+        return with_tags(findings, instance.get("Tags"))
 
     @staticmethod
     def _parse_stopped_since(reason: str) -> Optional[datetime]:
@@ -301,7 +301,7 @@ class AWSProvider:
                     )
                 )
 
-        return findings
+        return with_tags(findings, db.get("TagList"))
 
     # ── S3 ───────────────────────────────────────────────────────────────
 
@@ -511,8 +511,15 @@ class AWSProvider:
         findings: list[Finding] = []
         username = user["UserName"]
 
+        # A user with no console password (no login profile) cannot "sign in
+        # with just a password", so a missing MFA device is not that finding.
+        # This was AUDITCLI's main false positive in the 2026-12-21 rehearsal
+        # (6 programmatic-only users flagged). Their real risk -- long-lived
+        # active keys -- is covered by the key checks below.
+        console = self._has_console_password(username, iam)
         mfa_devices = iam.list_mfa_devices(UserName=username).get("MFADevices", [])
-        if not mfa_devices:
+        if not mfa_devices and console is not False:
+            verified = console is True
             findings.append(
                 Finding(
                     provider="aws",
@@ -521,14 +528,24 @@ class AWSProvider:
                     service="IAM",
                     resource_type="user",
                     resource_id=username,
-                    title="User has no MFA device",
-                    description="This IAM user can sign in with just a password.",
+                    title="User has no MFA device" if verified else "User has no MFA device (console password not verified)",
+                    description=(
+                        "This IAM user has a console password and no MFA device, so it can sign in with just a password."
+                        if verified
+                        else "This IAM user has no MFA device. Whether it has a console password could not be read "
+                        "(iam:GetLoginProfile denied); confirm with the credential report before reporting."
+                    ),
                     remediation="Require MFA for this user.",
                 )
             )
 
         keys = iam.list_access_keys(UserName=username).get("AccessKeyMetadata", [])
         for key in keys:
+            # An inactive key cannot be used, so "not rotated" does not apply
+            # (rehearsal false positive #7). Keys without a Status field are
+            # treated as active, the conservative reading.
+            if str(key.get("Status", "Active")).lower() != "active":
+                continue
             age_days = (datetime.now(timezone.utc) - key["CreateDate"]).days
             if age_days > 90:
                 findings.append(
@@ -539,13 +556,25 @@ class AWSProvider:
                         service="IAM",
                         resource_type="access_key",
                         resource_id=key["AccessKeyId"],
-                        title=f"Access key not rotated in {age_days} days",
-                        description="This access key has not been rotated recently.",
+                        title=f"Active access key not rotated in {age_days} days",
+                        description="This active access key has not been rotated recently.",
                         remediation="Rotate this access key.",
                     )
                 )
 
         return findings
+
+    @staticmethod
+    def _has_console_password(username: str, iam) -> Optional[bool]:
+        """True/False when known; None when the login profile cannot be read."""
+        try:
+            iam.get_login_profile(UserName=username)
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "NoSuchEntity":
+                return False
+            log.warning("[iam] could not read login profile for a user: %s", exc.response.get("Error", {}).get("Code"))
+            return None
 
     # ── Trusted Advisor ──────────────────────────────────────────────────
 

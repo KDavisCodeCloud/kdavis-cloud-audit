@@ -1,4 +1,5 @@
-"""Entry point: python -m audit --provider aws|azure --output report [--dry-run] [--submit]"""
+"""Entry point: python -m audit --provider aws|azure --output report [--dry-run] [--submit]
+             [--exclude-rg GLOB] [--exclude-resource GLOB] [--exclude-tag KEY=GLOB] [--exclude-file PATH]"""
 
 import argparse
 import json
@@ -14,6 +15,7 @@ from audit.config import load_config
 from audit.findings import sort_by_priority
 from audit.reporter import build_report, write_json_report, write_pdf_report
 from audit.sanitizer import sanitize_findings
+from audit.scope import ScopeRuleError, apply_scope, load_rules_file, parse_rule
 
 _DRY_RUN_PLAN = {
     "aws": [
@@ -46,7 +48,21 @@ def _parse_args(argv):
     parser.add_argument("--output", default="./reports", help="Directory to write reports into")
     parser.add_argument("--dry-run", action="store_true", help="Show what would be scanned, make no API calls")
     parser.add_argument("--submit", action="store_true", help="Also submit sanitized findings to Cloud Decoded")
+    scope = parser.add_argument_group("scope exclusions (applied before sanitization; see audit/scope.py)")
+    scope.add_argument("--exclude-rg", action="append", default=[], metavar="GLOB", help="Azure resource group to exclude")
+    scope.add_argument("--exclude-resource", action="append", default=[], metavar="GLOB", help="resource_id glob to exclude")
+    scope.add_argument("--exclude-tag", action="append", default=[], metavar="KEY=GLOB", help="exclude resources with this tag")
+    scope.add_argument("--exclude-file", metavar="PATH", help="file of rules: rg:<glob> / resource:<glob> / tag:<k>=<glob>")
     return parser.parse_args(argv)
+
+
+def _scope_rules(args):
+    rules = [parse_rule(f"rg:{g}") for g in args.exclude_rg]
+    rules += [parse_rule(f"resource:{g}") for g in args.exclude_resource]
+    rules += [parse_rule(f"tag:{t}") for t in args.exclude_tag]
+    if args.exclude_file:
+        rules += load_rules_file(Path(args.exclude_file))
+    return rules
 
 
 def _submit_findings(report: dict, api_url: str, api_key: str) -> Optional[dict]:
@@ -75,10 +91,18 @@ def _submit_findings(report: dict, api_url: str, api_key: str) -> Optional[dict]
 def main(argv=None) -> int:
     args = _parse_args(argv)
 
+    try:
+        rules = _scope_rules(args)
+    except (ScopeRuleError, OSError) as exc:
+        print(f"Scope exclusions not usable: {exc}", file=sys.stderr)
+        return 2
+
     if args.dry_run:
         print(f"[dry-run] Would scan {args.provider}:")
         for item in _DRY_RUN_PLAN[args.provider]:
             print(f"  - {item}")
+        for rule in rules:
+            print(f"[dry-run] Would exclude: {rule.text}")
         print("[dry-run] No API calls made, nothing written.")
         return 0
 
@@ -111,8 +135,11 @@ def main(argv=None) -> int:
         return 1
     duration = time.time() - start
 
-    sanitized = sanitize_findings(findings)
+    scoped = apply_scope(findings, rules)
+    sanitized = sanitize_findings(scoped.kept)
     report = build_report(sanitized, provider=args.provider, scan_duration_seconds=duration)
+    if rules:
+        report["scope"] = scoped.summary(rules)
 
     output_dir = Path(args.output)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -124,6 +151,8 @@ def main(argv=None) -> int:
     summary = report["summary"]
     print(f"Scan complete in {duration:.1f}s.")
     print(f"Total findings: {summary['total_findings']}")
+    if rules:
+        print(f"Excluded by scope rules: {len(scoped.excluded)} ({report['scope']['excluded_by_rule']})")
     print(f"Estimated monthly waste: ${summary['total_estimated_monthly_waste_usd']:,.2f}")
     print(f"Estimated annual waste:  ${summary['total_estimated_annual_waste_usd']:,.2f}")
     print(f"JSON report: {json_path}")

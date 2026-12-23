@@ -85,12 +85,39 @@ CLI flags (`audit/cli.py`):
 | `--output <dir>` | Directory to write reports into (default `./reports`). |
 | `--dry-run` | Prints which checks would run; makes no cloud API calls, writes nothing. |
 | `--submit` | Also POSTs the sanitized JSON report to Cloud Decoded for a prioritized remediation plan. |
+| `--exclude-rg <glob>` | Drop findings in matching Azure resource groups (repeatable). |
+| `--exclude-resource <glob>` | Drop findings whose resource ID matches (repeatable). |
+| `--exclude-tag <key>=<glob>` | Drop findings for resources carrying the tag (EC2, RDS and Azure resources only). |
+| `--exclude-file <path>` | One rule per line: `rg:<glob>`, `resource:<glob>`, `tag:<key>=<glob>`; `#` comments. |
+
+Scope exclusions run before sanitization (`audit/scope.py`). The JSON report gains a `scope` block with
+the rules, the number of findings each removed, and a note that tag rules apply only where tags were
+collected. Aggregate findings (top-5 spend lists) are not split by scope. An invalid rule stops the
+run before any API call (exit 2).
+
+IAM checks skip two known false positives: "no MFA" is raised only for users with a console password
+(`iam:GetLoginProfile`; if that read is denied the finding says "console password not verified"), and
+"not rotated" applies to active keys only.
 
 A scan writes two timestamped files into the output directory:
 - `findings_<timestamp>.json` — sanitized findings + summary
 - `findings_report_<timestamp>.pdf` — the formatted PDF report
 
 and prints a summary plus the top 3 findings by priority to stdout.
+
+### Curated customer report (`python -m audit.curated`)
+
+```bash
+python -m audit.curated --findings curated.csv --meta report.json --out report.pdf [--draft]
+```
+
+Renders only human-reviewed findings into the customer PDF. The CSV needs `id, severity, title,
+evidence, recommendation` (or `next_step`), and `qa_status` = `validated | rejected | pending`. A FINAL
+render refuses pending findings, unknown severities, duplicate ids, missing fields and banned claims
+(insurance, attorney approval, certification, guaranteed outcomes). Rejected findings are listed by id
+in the quality-review section, not in the body. The `label` from the meta JSON is printed in every
+page footer. A `<out>.qa.json` sidecar records counts, page count and input hashes. See the module
+docstring for the meta fields.
 
 ### `--submit`
 
