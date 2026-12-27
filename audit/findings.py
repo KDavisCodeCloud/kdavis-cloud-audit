@@ -44,10 +44,30 @@ class Finding:
     # (audit/scope.py) before sanitization; never written to the report,
     # because tag values can carry names or other identifying text.
     tags: dict = field(default_factory=dict, compare=False, repr=False)
+    # Provenance. "native" = this collector read the live resource itself; "azure_advisor" /
+    # "azure_defender" = a provider recommendation passed through (provider_ref = the recommendation
+    # or assessment name, provider_updated_at = the provider's own timestamp for it).
+    source: str = "native"
+    provider_ref: str = ""
+    provider_updated_at: str = ""
+    # Live-state verification (audit/providers/azure_verify.py). "live_inventory" for native findings;
+    # pass-through findings are "verified", "unverified", "suppressed_deleted" or "suppressed_state_changed".
+    # Only "live_inventory" and "verified" are actionable.
+    verification: str = "live_inventory"
+    verification_reason: str = ""
+    verified_at: str = ""
 
     def __post_init__(self):
         if self.estimated_monthly_waste_usd < 0:
             raise ValueError("estimated_monthly_waste_usd cannot be negative")
+
+    @property
+    def actionable(self) -> bool:
+        return self.verification in ("live_inventory", "verified")
+
+    @property
+    def suppressed(self) -> bool:
+        return self.verification.startswith("suppressed_")
 
     def to_dict(self) -> dict:
         return {
@@ -63,6 +83,13 @@ class Finding:
             "remediation": self.remediation,
             "estimated_monthly_waste_usd": self.estimated_monthly_waste_usd,
             "detected_at": self.detected_at,
+            "source": self.source,
+            "provider_ref": self.provider_ref,
+            "provider_updated_at": self.provider_updated_at,
+            "verification": self.verification,
+            "verification_reason": self.verification_reason,
+            "verified_at": self.verified_at,
+            "actionable": self.actionable,
         }
 
 

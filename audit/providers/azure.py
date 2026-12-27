@@ -39,6 +39,12 @@ from azure.mgmt.security import SecurityCenter
 from azure.mgmt.storage import StorageManagementClient
 
 from audit.findings import Category, Finding, Severity
+from audit.providers.azure_verify import (
+    UNVERIFIED,
+    ResourceVerifier,
+    Verification,
+    target_resource_id,
+)
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +60,13 @@ def _az_tags(resource) -> dict:
     if not isinstance(tags, dict):
         return {}
     return {str(k).lower(): str(v if v is not None else "").lower() for k, v in tags.items() if k}
+
+
+def _iso(value) -> str:
+    """Provider timestamp as ISO-8601 text ('' when absent)."""
+    if value is None:
+        return ""
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
 
 
 class AzureConfigError(Exception):
@@ -93,9 +106,21 @@ class AzureProvider:
         self.credential = credential or DefaultAzureCredential()
         self.subscription_id = subscription_id or _get_subscription_id()
         self.scope = f"/subscriptions/{self.subscription_id}"
+        # Pass-through recommendations whose resource is gone or whose state no longer matches the advice.
+        # Kept OUT of collect()'s return value (never shown as findings) but recorded here, with reasons,
+        # so callers can count and report them instead of silently dropping them.
+        self.suppressed: list[Finding] = []
+        self.verifier = ResourceVerifier(
+            self.subscription_id,
+            lambda: ResourceManagementClient(self.credential, self.subscription_id),
+            lambda: ComputeManagementClient(self.credential, self.subscription_id),
+        )
 
     def collect(self) -> list[Finding]:
+        """Every presentable finding: native ones plus pass-through recommendations that are verified
+        (actionable) or unverified (labeled, not actionable). Suppressed ones go to ``self.suppressed``."""
         findings: list[Finding] = []
+        self.suppressed = []
         collectors = [
             self._collect_cost_management,
             self._collect_advisor,
@@ -140,7 +165,8 @@ class AzureProvider:
                         remediation="Grant Reader access for this service and re-run the audit.",
                     )
                 )
-        return findings
+        self.suppressed = [f for f in findings if f.suppressed]
+        return [f for f in findings if not f.suppressed]
 
     # ── Cost Management ──────────────────────────────────────────────────
 
@@ -190,26 +216,76 @@ class AzureProvider:
     # ── Advisor ──────────────────────────────────────────────────────────
 
     def _collect_advisor(self) -> list[Finding]:
+        """Advisor Cost + Security recommendations, each verified against live ARM state first.
+
+        Advisor lags real state by up to a day or two, so a recommendation is only actionable after
+        its resource is confirmed to exist (and, for VM power-state advice, to still be in the state
+        the advice assumes). See audit/providers/azure_verify.py for the outcomes."""
         client = AdvisorManagementClient(self.credential, self.subscription_id)
         findings: list[Finding] = []
 
         for category, finding_category in (("Cost", Category.WASTE), ("Security", Category.SECURITY)):
             recommendations = client.recommendations.list(filter=f"Category eq '{category}'")
             for rec in recommendations:
+                problem = rec.short_description.problem if rec.short_description else None
+                metadata = getattr(rec, "resource_metadata", None)
+                resource_id = target_resource_id(getattr(rec, "id", None), getattr(metadata, "resource_id", None))
+                verification = self._verify(resource_id, getattr(rec, "recommendation_type_id", None), problem)
                 findings.append(
-                    Finding(
-                        provider="azure",
+                    self._passthrough_finding(
+                        source="azure_advisor",
+                        source_label="Azure Advisor",
+                        provider_ref=str(getattr(rec, "name", None) or ""),
+                        provider_updated_at=_iso(getattr(rec, "last_updated", None)),
+                        verification=verification,
                         category=finding_category,
                         severity=Severity.HIGH if rec.impact == "High" else Severity.MEDIUM,
                         service="ADVISOR",
                         resource_type=rec.impacted_field or "resource",
                         resource_id=rec.impacted_value or rec.id or "unknown",
-                        title=(rec.short_description.problem if rec.short_description else "Advisor recommendation")[:200],
+                        title=(problem or "Advisor recommendation")[:200],
                         description=(rec.short_description.solution if rec.short_description else "")[:500],
                         remediation=rec.short_description.solution if rec.short_description else "See Azure Advisor for details.",
                     )
                 )
         return findings
+
+    def _verify(self, resource_id, recommendation_type_id=None, problem=None) -> Verification:
+        try:
+            return self.verifier.verify(resource_id, recommendation_type_id, problem)
+        except Exception as exc:  # noqa: BLE001 - verification must never crash or silently pass a rec
+            log.warning("verification failed unexpectedly: %s", exc)
+            return Verification(UNVERIFIED, f"verification error ({type(exc).__name__}); not checked")
+
+    @staticmethod
+    def _passthrough_finding(*, source, source_label, provider_ref, provider_updated_at, verification,
+                             title, description, **fields) -> Finding:
+        """A provider recommendation as a Finding, carrying provenance and its verification outcome.
+
+        Verified: worded as reported by the provider, confirmed at scan time. Unverified: labeled as such
+        in the title so no reader (or downstream grouping) can mistake it for an actionable item."""
+        as_of = f" (last updated {provider_updated_at})" if provider_updated_at else ""
+        if verification.status == UNVERIFIED:
+            title = f"Unverified: {title}"[:200]
+            note = (f"As reported by {source_label}{as_of}. Not verified against current inventory "
+                    f"({verification.reason}); not actionable until confirmed.")
+        elif verification.actionable:
+            note = f"As reported by {source_label}{as_of}; {verification.reason}."
+        else:
+            note = f"As reported by {source_label}{as_of}; suppressed: {verification.reason}."
+        description = f"{description} {note}".strip() if description else note
+        return Finding(
+            provider="azure",
+            title=title,
+            description=description[:800],
+            source=source,
+            provider_ref=provider_ref,
+            provider_updated_at=provider_updated_at,
+            verification=verification.status,
+            verification_reason=verification.reason,
+            verified_at=verification.checked_at,
+            **fields,
+        )
 
     # ── Virtual Machines ─────────────────────────────────────────────────
 
@@ -502,6 +578,7 @@ class AzureProvider:
     # ── Security Center ──────────────────────────────────────────────────
 
     def _collect_security_center(self) -> list[Finding]:
+        """Defender for Cloud high-severity unhealthy assessments, each existence-verified like Advisor."""
         client = SecurityCenter(self.credential, self.subscription_id)
         findings: list[Finding] = []
 
@@ -510,9 +587,16 @@ class AzureProvider:
             severity = getattr(assessment.metadata, "severity", None) if assessment.metadata else None
             if status != "Unhealthy" or severity != "High":
                 continue
+            details = getattr(assessment, "resource_details", None)
+            resource_id = target_resource_id(getattr(assessment, "id", None), getattr(details, "id", None))
             findings.append(
-                Finding(
-                    provider="azure",
+                self._passthrough_finding(
+                    source="azure_defender",
+                    source_label="Microsoft Defender for Cloud",
+                    provider_ref=str(getattr(assessment, "name", None) or ""),
+                    provider_updated_at=_iso(getattr(assessment.status, "status_change_date", None)
+                                             or getattr(assessment.status, "first_evaluation_date", None)),
+                    verification=self._verify(resource_id),
                     category=Category.SECURITY,
                     severity=Severity.HIGH,
                     service="SECURITY_CENTER",

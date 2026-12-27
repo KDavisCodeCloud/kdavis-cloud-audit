@@ -126,7 +126,11 @@ def main(argv=None) -> int:
             from audit.providers.azure import AzureConfigError, AzureProvider  # deferred: same reason
 
             try:
-                findings = AzureProvider().collect()
+                azure = AzureProvider()
+                findings = azure.collect()
+                if azure.suppressed:
+                    print(f"Suppressed {len(azure.suppressed)} provider recommendation(s) whose resource no longer "
+                          "exists or no longer matches the advice (verified against live state).", file=sys.stderr)
             except AzureConfigError as exc:
                 print(str(exc), file=sys.stderr)
                 return 1
