@@ -119,6 +119,10 @@ def sanitize_finding(finding: Finding) -> Finding:
         title=scrub_text(finding.title),
         description=scrub_text(finding.description),
         remediation=scrub_text(finding.remediation),
+        # Provenance is kept as-is: provider_ref is the provider's recommendation/assessment NAME (a hash
+        # or assessment-type GUID, not a tenant/subscription/resource id) and provider_updated_at is a
+        # timestamp. The free-text verification reason is scrubbed like every other text field.
+        verification_reason=scrub_text(finding.verification_reason),
     )
 
 
