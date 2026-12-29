@@ -32,3 +32,6 @@ dev = [
 
 [tool.setuptools.packages.find]
 include = ["audit*"]
+
+[tool.setuptools.package-data]
+audit = ["brand/*.png"]
