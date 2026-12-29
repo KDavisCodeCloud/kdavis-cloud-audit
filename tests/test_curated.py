@@ -136,7 +136,7 @@ def test_thd_branding_adds_logo_legal_line_and_corporate_palette(tmp_path):
     gate = render(load_findings(_csv(tmp_path, [_row(1)])), _thd_meta(), out, compress=False)
     pdf = _pdf_text(out)
     assert gate["branding"] == "thd" and "/Subtype /Image" in pdf
-    assert "THD Agentic Systems, a brand of Decoded Holdings LLC" in pdf and "support@thdagentic.com" in pdf
+    assert "THD Agentic Systems, a brand of THD Business Solutions LLC" in pdf and "Decoded Holdings" not in pdf and "support@thdagentic.com" in pdf
     assert "https://thdagentic.com" in pdf and "d/b/a" not in pdf.lower() and "Systems LLC" not in pdf.replace("Holdings LLC", "")
     assert ".003922 .098039 .25098 rg" in pdf          # navy #011940 as a fill colour
     assert LABEL in pdf                                 # existing label rule kept
@@ -146,7 +146,7 @@ def test_default_branding_is_unchanged_product_page(tmp_path):
     out = tmp_path / "none.pdf"
     render(load_findings(_csv(tmp_path, [_row(1)])), dict(META), out, compress=False)
     pdf = _pdf_text(out)
-    assert "/Subtype /Image" not in pdf and "Decoded Holdings" not in pdf and ".027451 .035294 .062745 rg" in pdf   # #070910
+    assert "/Subtype /Image" not in pdf and "Business Solutions" not in pdf and "Decoded Holdings" not in pdf and ".027451 .035294 .062745 rg" in pdf   # #070910
 
 
 def test_partner_branding_has_no_thd_logo_name_or_colours(tmp_path):
@@ -155,13 +155,14 @@ def test_partner_branding_has_no_thd_logo_name_or_colours(tmp_path):
                   compress=False)
     pdf = _pdf_text(out)
     assert gate["branding"] == "partner" and "Example Managed Services" in pdf and LABEL in pdf
-    for banned in ("THD", "thdagentic", "Agentic", "Decoded", "/Subtype /Image"):
+    for banned in ("THD", "thdagentic", "Agentic", "Decoded", "Business Solutions", "/Subtype /Image"):
         assert banned not in pdf, banned
     for navy_or_copper in (".003922 .098039 .25098", ".866667 .443137 .082353", ".74902 .333333 .043137"):
         assert navy_or_copper not in pdf
 
 
 @pytest.mark.parametrize("field,value", [("prepared_by", "THD Agentic Systems"), ("summary", "Delivered by THD."),
+                                         ("prepared_by", "Business Solutions LLC"),
                                          ("customer", "Client via Cloud Decoded")])
 def test_partner_report_refuses_thd_names_in_inputs(tmp_path, field, value):
     with pytest.raises(QAGateError, match="names THD"):

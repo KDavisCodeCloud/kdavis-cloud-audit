@@ -17,7 +17,7 @@ meta JSON: report_id, title, customer, label, prepared_by, version, date,
   roadmap [{"phase": str, "items": [str]}]  (all lists optional)
   branding = "none" (default: the existing product-styled page) | "thd" | "partner"
     thd      THD-delivered assessment: official THD Agentic Systems logo (pinned brand library file, sha256-checked),
-             navy/copper palette, "THD Agentic Systems, a brand of Decoded Holdings LLC", support and website line.
+             navy/copper palette, "THD Agentic Systems, a brand of THD Business Solutions LLC", support and website line.
     partner  Authorized white-label engagement: needs partner_name (optional partner_accent #rrggbb). No THD logo,
              name or colour is added, and the gate refuses any THD name in the report text (owner decision 2).
 
@@ -75,13 +75,13 @@ _ALLOWED = [
 
 BRANDINGS = ("none", "thd", "partner")
 # THD corporate identity (owner decisions 1 and 4, 2026-12-29; brand library 1.0.0). No "d/b/a" until the trade name is verified.
-THD_BRAND_LINE = "THD Agentic Systems, a brand of Decoded Holdings LLC"
+THD_BRAND_LINE = "THD Agentic Systems, a brand of THD Business Solutions LLC"   # legal entity (owner, 12/29)
 THD_CONTACT = "support@thdagentic.com  ·  https://thdagentic.com"
 THD_LOGO = Path(__file__).with_name("brand") / "thd-agentic-systems-horizontal-full@2x.png"
 THD_LOGO_SHA256 = "83add4118c08ec6cde548eeb7d9fc600e1a0959e98cbd2b13209b6cb6d79c35a"
 THD_LOGO_PX = (1200, 315)
 # Strings that identify THD; a partner (white-label) report must contain none of them.
-THD_MARKERS = ("THD", "thdagentic", "Agentic Systems", "Decoded Holdings", "Cloud Decoded")
+THD_MARKERS = ("THD", "thdagentic", "Agentic Systems", "Business Solutions LLC", "Decoded Holdings", "Cloud Decoded")
 _ACCENT_RX = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 _THEMES = {
