@@ -37,21 +37,47 @@ def test_no_wrong_entity_name_in_customer_facing_files():
     assert not offenders, offenders
 
 
-def test_rendered_report_never_names_wrong_entity(tmp_path):
+def _raw_pdf_report(tmp_path, title, monkeypatch):
+    """Render the scan report with page compression OFF so page text is visible in the raw bytes."""
+    from reportlab import rl_config
+
     from audit.findings import Category, Finding, Severity
     from audit.reporter import build_report, write_json_report, write_pdf_report
 
+    monkeypatch.setattr(rl_config, "pageCompression", 0)
     findings = [
         Finding(
             provider="aws", category=Category.WASTE, severity=Severity.HIGH,
             service="EC2", resource_type="instance", resource_id="i-REDACTED",
-            title="Stopped instance", description="Stopped for 10 days.",
+            title=title, description="Stopped for 10 days.",
             remediation="Terminate it.", estimated_monthly_waste_usd=120.0,
         )
     ]
     report = build_report(findings, provider="aws", scan_duration_seconds=1.0)
     write_json_report(report, tmp_path / "r.json")
     write_pdf_report(report, findings, tmp_path / "r.pdf")
-    blob = (tmp_path / "r.json").read_bytes() + (tmp_path / "r.pdf").read_bytes()
+    return (tmp_path / "r.json").read_bytes(), (tmp_path / "r.pdf").read_bytes()
+
+
+def test_rendered_report_never_names_wrong_entity(tmp_path, monkeypatch):
+    js, pdf = _raw_pdf_report(tmp_path, "Stopped instance", monkeypatch)
+    assert b"Stopped instance" in pdf  # page text is readable, so the check below can fail
     for banned in BANNED:
-        assert banned.encode() not in blob
+        assert banned.encode() not in js + pdf
+
+
+def test_pdf_check_is_not_vacuous(tmp_path, monkeypatch):
+    _, pdf = _raw_pdf_report(tmp_path, "THD Agentic Systems LLC", monkeypatch)
+    assert b"THD Agentic Systems LLC" in pdf
+
+
+def test_curated_report_names_no_wrong_entity(tmp_path):
+    from tests.test_curated import META, _csv, _row
+
+    from audit.curated import load_findings, render
+
+    render(load_findings(_csv(tmp_path, [_row(1)])), META, tmp_path / "c.pdf", compress=False)
+    raw = (tmp_path / "c.pdf").read_bytes()
+    assert b"Finding 1" in raw and META["prepared_by"].encode() in raw
+    for banned in BANNED:
+        assert banned.encode() not in raw
